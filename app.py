@@ -1,370 +1,289 @@
+"""🌊 KKU Smart Flood AI V3.3 — Streamlit web application."""
+import sys
+from datetime import datetime
 from pathlib import Path
-import joblib
+
+import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
-import folium
-from branca.element import Element
-from streamlit_folium import st_folium
 
-from src.prediction import predict_risk, apply_realtime_safety_layer
-from src.data_analysis import load_data, feature_importance, create_feature_importance_chart
-from src.weather_api import PROVINCES, fetch_province_data, fetch_rain_map, fetch_weather_forecast_7days
-from src.usage_analytics import register_session, record_province, get_usage_stats
-import uuid
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-st.set_page_config(page_title="KMUTNB Smart Flood AI V3", page_icon="🌊", layout="wide")
-st.title("🌊 KMUTNB Smart Flood AI")
-st.subheader("ระบบ AI สำหรับประเมินความเสี่ยงน้ำท่วมจากข้อมูลฝน ระดับน้ำ และสถานีตรวจวัดจริง")
-st.info("V3 เชื่อมข้อมูล ThaiWater + Open-Meteo และแสดง Weather Forecast 7 วันตามจังหวัดที่เลือก พร้อม Real-time Water Safety Layer")
+from src import data_analysis as da  # noqa: E402
+from src import prediction as pred  # noqa: E402
+from src import weather_api as wx  # noqa: E402
 
-# สถิติการใช้งานแบบไม่เก็บ IP หรือข้อมูลระบุตัวบุคคล
-if "usage_session_id" not in st.session_state:
-    st.session_state.usage_session_id = str(uuid.uuid4())
-    register_session(st.session_state.usage_session_id)
-if st.session_state.get("last_recorded_province") != st.session_state.get("province_data_province"):
-    # บันทึกเมื่อมีข้อมูลจังหวัดที่โหลดสำเร็จแล้วเท่านั้น (ดูบล็อกบันทึกด้านล่าง)
-    pass
+st.set_page_config(page_title="KKU Smart Flood AI", page_icon="🌊", layout="wide")
+
+NO_DATA = "ไม่มีข้อมูล"
+THAI_DAYS = ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"]
+STATUS_TH = {"normal": "ปกติ", "warning": "เฝ้าระวัง", "critical": "วิกฤต",
+             "overbank": "ล้นตลิ่ง", "unknown": NO_DATA}
+RISK_TEXT = {
+    "LOW": ("🟢", "ความเสี่ยงอยู่ในระดับต่ำ ควรติดตามสภาพอากาศตามปกติ"),
+    "MEDIUM": ("🟡", "ควรติดตามปริมาณฝนและระดับน้ำอย่างใกล้ชิด"),
+    "HIGH": ("🔴", "ควรเฝ้าระวังสถานการณ์และติดตามประกาศจากหน่วยงานที่เกี่ยวข้อง"),
+}
+DISCLAIMER = ("ระบบนี้เป็นโครงงานเพื่อการศึกษาและสาธิตการใช้ Machine Learning และข้อมูล API "
+              "ไม่ควรใช้แทนระบบเตือนภัยอย่างเป็นทางการ")
 
 
-if not Path("models/flood_model.pkl").exists(): st.error("ไม่พบโมเดล กรุณารัน generate_data.py และ train_model.py"); st.stop()
-bundle=joblib.load("models/flood_model.pkl"); df=load_data()
-if "history" not in st.session_state: st.session_state.history=[]
+# ---------------------------------------------------------------- cached API calls
+@st.cache_data(ttl=300, show_spinner="กำลังดึงข้อมูล ThaiWater...")
+def get_thaiwater(province):
+    return wx.fetch_thaiwater_province(province)
 
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_weather(province):
+    return wx.fetch_current_weather(province)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_forecast(province):
+    return wx.fetch_forecast(province)
+
+
+@st.cache_data(ttl=600, show_spinner="กำลังโหลดแผนที่ฝน...")
+def get_rain_map():
+    return wx.fetch_rain_map_points()
+
+
+def fmt(value, unit="", digits=1):
+    return NO_DATA if value is None else f"{value:.{digits}f}{unit}"
+
+
+def fmt_int(value):
+    return NO_DATA if value is None else str(int(value))
+
+
+# ---------------------------------------------------------------- header
+st.title("🌊 KKU Smart Flood AI")
+st.write("ระบบ AI สำหรับประเมินความเสี่ยงน้ำท่วมจากข้อมูลฝน ระดับน้ำ และสถานีตรวจวัดจริง")
+st.caption("V3.3 · ข้อมูลจาก ThaiWater และ Open-Meteo เป็นข้อมูลจริง แต่โมเดล AI เป็น Prototype "
+           "ที่ฝึกจาก Synthetic Dataset (ข้อมูลจำลอง)")
+
+# ---------------------------------------------------------------- Section 1
 st.header("1. เลือกจังหวัดและอัปเดตข้อมูล API")
-province=st.selectbox("จังหวัดของพื้นที่ที่ต้องการวิเคราะห์ (77 จังหวัด)",list(PROVINCES.keys()),index=list(PROVINCES.keys()).index("ฉะเชิงเทรา"))
-# ดึงข้อมูลใหม่โดยอัตโนมัติเมื่อเลือกจังหวัดที่ต่างจากข้อมูลใน session
-# ปุ่มอัปเดตยังใช้สำหรับบังคับดึงข้อมูลล่าสุดของจังหวัดเดิมได้
-province_changed = st.session_state.get("province_data_province") != province
-manual_refresh = st.button("🔄 อัปเดตข้อมูล ThaiWater + สภาพอากาศ", use_container_width=True)
-if province_changed or manual_refresh:
-    try:
-        with st.spinner(f"กำลังดึงข้อมูลล่าสุดของ {province}..."):
-            fresh_data = fetch_province_data(province)
-            fresh_forecast = fetch_weather_forecast_7days(province)
-            st.session_state.province_data = fresh_data
-            st.session_state.weather_forecast = fresh_forecast
-            st.session_state.province_data_province = province
-            st.session_state.weather_forecast_province = province
-            if st.session_state.get("last_recorded_province") != province:
-                record_province(st.session_state.usage_session_id, province)
-                st.session_state.last_recorded_province = province
-            st.session_state.api_error = None
-            # ล้างผลเดิม เพื่อไม่ให้ผลของจังหวัดก่อนหน้าค้างอยู่
-            for key in ("prediction", "model_prediction", "probabilities", "reasons", "prediction_province", "prediction_data_updated_at"):
-                st.session_state.pop(key, None)
-    except Exception as e:
-        st.session_state.api_error = str(e)
-        # ป้องกันการนำข้อมูลของจังหวัดก่อนหน้ามาใช้วิเคราะห์
-        if st.session_state.get("province_data_province") != province:
-            st.session_state.pop("province_data", None)
-            st.session_state.pop("weather_forecast", None)
-            st.session_state.pop("province_data_province", None)
-            st.session_state.pop("weather_forecast_province", None)
-if st.session_state.get("api_error"):
-    st.error("ดึงข้อมูล API ไม่สำเร็จ: " + st.session_state.api_error)
+provinces = sorted(wx.PROVINCES)
+province = st.selectbox("จังหวัด (77 จังหวัด)", provinces, index=provinces.index("ขอนแก่น"))
+if st.button("🔄 อัปเดตข้อมูล ThaiWater + สภาพอากาศ"):
+    st.cache_data.clear()
+    st.rerun()
 
-data=st.session_state.get("province_data")
-if data and st.session_state.get("province_data_province")==province:
-    c=st.columns(4)
-    c[0].metric("ฝน 1 ชม.",f"{data['rainfall_1h']:.1f} mm")
-    c[1].metric("ฝน 24 ชม.",f"{data['rainfall_24h']:.1f} mm")
-    c[2].metric("ฝนสะสม 3 วัน",f"{data['rainfall_3d']:.1f} mm" if data['rainfall_3d'] is not None else "ไม่มีข้อมูล")
-    c[3].metric("ฝนสะสม 7 วัน",f"{data['rainfall_7d']:.1f} mm" if data['rainfall_7d'] is not None else "ไม่มีข้อมูล")
+tw = get_thaiwater(province)
+weather = get_weather(province)
+summary, rain = tw["summary"], tw["rain"]
 
-    c=st.columns(4)
-    c[0].metric("ระดับน้ำสูงสุด",f"{data['water_level_m']:.2f} m" if data['water_level_m'] is not None else "ไม่มีข้อมูล")
-    c[1].metric("แนวโน้มระดับน้ำ",f"{data['water_trend_m']:+.2f} m")
-    c[2].metric("สถานีล้นตลิ่ง",str(data['overbank_count']))
-    c[3].metric("สถานีเตือน/วิกฤต",str(data['warning_station_count']))
-    st.caption(f"ThaiWater: {data['water_station_count']} สถานีระดับน้ำ | อัปเดตข้อมูลเมื่อ {data['updated_at']}")
-    if data['overbank_count']>0: st.error(f"⚠️ พบสถานีน้ำล้นตลิ่ง {data['overbank_count']} สถานีในจังหวัด {province}")
-    elif data['critical_station_count']>0: st.warning(f"⚠️ พบสถานีระดับวิกฤต {data['critical_station_count']} สถานี")
-    if data['water_stations']:
-        st.subheader("สถานีระดับน้ำล่าสุด")
-        st.caption("กด “เปิดสถานี ↗” ที่อยู่ข้างชื่อสถานี เพื่อดูรายละเอียดของสถานีนั้นบน THData")
+if tw["errors"]:
+    with st.expander(f"⚠️ ThaiWater: ดึงข้อมูลบางส่วนไม่ได้ ({len(tw['errors'])} รายการ)"):
+        for e in tw["errors"]:
+            st.write("-", e)
+st.caption("ปริมาณฝน = ค่าสูงสุดจากสถานีวัดฝนของ ThaiWater ในจังหวัดที่เลือก "
+           "หาก API ไม่มีข้อมูลจะแสดงว่า \"ไม่มีข้อมูล\" และไม่สร้างค่าขึ้นเอง")
 
-        station_df = pd.DataFrame(data['water_stations']).rename(columns={
-            "station": "ชื่อสถานี",
-            "level_msl": "ระดับน้ำล่าสุด (ม. MSL)",
-            "trend_m": "แนวโน้ม (ม.)",
-            "situation_level": "ระดับสถานการณ์",
-            "bank_status": "สถานะเทียบตลิ่ง",
-            "source_url": "เปิดสถานี"
-        })
+c = st.columns(4)
+c[0].metric("Rain 1h", fmt(rain.get("1h"), " mm"))
+c[1].metric("Rain 24h", fmt(rain.get("24h"), " mm"))
+c[2].metric("Rain 3d", fmt(rain.get("3d"), " mm"))
+c[3].metric("Rain 7d", fmt(rain.get("7d"), " mm"))
 
-        # ใช้ลิงก์รายสถานีจาก API; ถ้าไม่มี URL จะลองสร้างจากรหัสสถานี
-        if "เปิดสถานี" not in station_df.columns:
-            station_df["เปิดสถานี"] = None
+c = st.columns(4)
+c[0].metric("Max Water Level", fmt(summary["max_level"], " m", 2))
+c[1].metric("Water Trend", summary["trend"] or NO_DATA)
+c[2].metric("Overbank Stations", fmt_int(summary["overbank"]))
+c[3].metric("Warning/Critical Stations", fmt_int(summary["warning_critical"]))
 
-        if "เปิดสถานี" in station_df.columns:
-            station_df["เปิดสถานี"] = station_df["เปิดสถานี"].where(
-                station_df["เปิดสถานี"].astype(str).str.startswith("https://"),
-                None
-            )
-
-        # ให้คอลัมน์ลิงก์อยู่ติดกับชื่อสถานีตามที่ผู้ใช้ร้องขอ
-        preferred_order = [
-            "ชื่อสถานี", "เปิดสถานี", "ระดับน้ำล่าสุด (ม. MSL)",
-            "แนวโน้ม (ม.)", "ระดับสถานการณ์", "สถานะเทียบตลิ่ง"
-        ]
-        ordered_columns = [c for c in preferred_order if c in station_df.columns]
-        ordered_columns += [c for c in station_df.columns if c not in ordered_columns]
-        station_df = station_df[ordered_columns]
-
-        st.dataframe(
-            station_df,
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "เปิดสถานี": st.column_config.LinkColumn(
-                    "อ้างอิงระดับน้ำ",
-                    display_text="เปิดสถานี ↗",
-                    help="เปิดหน้ารายละเอียดของสถานีนี้บน THData"
-                ),
-                "ระดับน้ำล่าสุด (ม. MSL)": st.column_config.NumberColumn(format="%.2f"),
-                "แนวโน้ม (ม.)": st.column_config.NumberColumn(format="%+.2f")
-            }
-        )
-
-    forecast=st.session_state.get("weather_forecast")
-    if forecast and st.session_state.get("weather_forecast_province")==province:
-        st.subheader("🌤️ Weather Forecast 7 วัน")
-        st.caption(f"เริ่มจากวันนี้ • จังหวัด {province} • ข้อมูลพยากรณ์จาก Open-Meteo")
-        cards=[]
-        for day in forecast["forecast"]:
-            tmax="-" if day["temp_max"] is None else f"{day['temp_max']:.0f}°"
-            tmin="-" if day["temp_min"] is None else f"{day['temp_min']:.0f}°"
-            p="-" if day["rain_probability"] is None else f"{day['rain_probability']:.0f}%"
-            cards.append(f"""<div style='flex:1;min-width:135px;background:#fff;border:1px solid #d9e2ec;border-radius:12px;padding:12px 10px;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,.06)'>
-<div style='font-size:15px;font-weight:700;color:#17324d'>{day['label']}</div>
-<div style='font-size:12px;color:#64748b'>{day['date']}</div>
-<div style='font-size:34px;margin:6px 0'>{day['icon']}</div>
-<div style='font-size:12px;min-height:36px;color:#334155'>{day['description']}</div>
-<div style='font-size:17px;font-weight:700;margin-top:6px'>{tmax} / {tmin}C</div>
-<div style='font-size:12px;color:#2563eb;margin-top:5px'>🌧️ ฝน {day['rain_mm']:.1f} mm</div>
-<div style='font-size:12px;color:#475569'>โอกาสฝน {p}</div>
-</div>""")
-        st.markdown("<div style='display:flex;gap:10px;overflow-x:auto;padding:4px 0 12px'>"+"".join(cards)+"</div>",unsafe_allow_html=True)
+st.subheader("สถานีระดับน้ำล่าสุด")
+if tw["stations"]:
+    st.dataframe(pd.DataFrame([{
+        "สถานี": s["name"],
+        "ระดับน้ำ (ม.)": s["level"],
+        "เวลาข้อมูล": s["time"] or NO_DATA,
+        "สถานะ": STATUS_TH.get(s["status"], NO_DATA),
+    } for s in tw["stations"]]), use_container_width=True, hide_index=True)
 else:
-    st.warning("กดปุ่มอัปเดตเพื่อดึงข้อมูลล่าสุดจาก ThaiWater และ Open-Meteo")
+    st.info("ไม่พบข้อมูลสถานีระดับน้ำของจังหวัดนี้จาก ThaiWater ในขณะนี้")
 
-st.header("🗺️ แผนที่ฝน 24 ชั่วโมงย้อนหลัง")
-
-# Load automatically on the first page visit; keep the manual refresh button.
-if "rain_map" not in st.session_state and "rain_map_error" not in st.session_state:
-    try:
-        with st.spinner("กำลังโหลดข้อมูลสถานีฝน 24 ชั่วโมงย้อนหลัง..."):
-            st.session_state.rain_map=fetch_rain_map()
-            st.session_state.rain_map_error=None
-    except Exception as e:
-        st.session_state.rain_map=[]
-        st.session_state.rain_map_error=str(e)
-
-if st.button("📍 โหลด/รีเฟรชแผนที่ฝน",use_container_width=True):
-    try:
-        with st.spinner("กำลังอัปเดตแผนที่ฝน 24 ชั่วโมงย้อนหลัง..."):
-            st.session_state.rain_map=fetch_rain_map()
-            st.session_state.rain_map_error=None
-    except Exception as e:
-        st.session_state.rain_map=[]
-        st.session_state.rain_map_error=str(e)
-
-if st.session_state.get("rain_map_error"):
-    st.error("โหลดแผนที่ไม่สำเร็จ: "+st.session_state.rain_map_error)
-
-points=st.session_state.get("rain_map",[])
-if points:
-    selected_lat, selected_lon = PROVINCES.get(province, (13.5, 101.0))
-    province_points = [p for p in points if str(p.get("province", "")).strip() == province]
-    st.caption(
-        f"พบจุดข้อมูลฝน {len(points):,} จุด | จังหวัดที่เลือก: {province} "
-        f"(จุดสถานีที่จับคู่ชื่อจังหวัดได้ {len(province_points):,} จุด) | "
-        f"แหล่งข้อมูล: {points[0].get('source', 'ไม่ระบุ')}"
-    )
-    # Focus the map on the selected province and pin its representative province coordinate.
-    m=folium.Map(location=[selected_lat,selected_lon],zoom_start=8,tiles="OpenStreetMap")
-    folium.Marker(
-        [selected_lat,selected_lon],
-        tooltip=f"จังหวัดที่เลือก: {province}",
-        popup=folium.Popup(
-            f"<b>จังหวัดที่เลือก: {province}</b><br>หมุดนี้เป็นพิกัดตัวแทนจังหวัด ไม่ใช่พิกัดสถานีวัดฝน",
-            max_width=320
-        ),
-        icon=folium.Icon(color="purple",icon="map-marker",prefix="fa")
-    ).add_to(m)
-    folium.Circle([selected_lat,selected_lon],radius=18000,color="purple",fill=False,weight=2).add_to(m)
-    def rain_color(v):
-        if v<=10:return "blue"
-        if v<=20:return "lightblue"
-        if v<=35:return "green"
-        if v<=50:return "yellow"
-        if v<=70:return "orange"
-        if v<=90:return "darkorange"
-        return "red"
-    for p in points:
-        is_selected_province = str(p.get("province", "")).strip() == province
-        popup=f"<b>{p['station']}</b><br>จังหวัด: {p['province']}<br>ฝน 24 ชม.: {p['rain_24h']:.1f} mm<br>เวลา: {p['time']}"
-        folium.CircleMarker(
-            [p['lat'],p['lon']], radius=7 if is_selected_province else 4,
-            color="magenta" if is_selected_province else rain_color(p['rain_24h']),
-            fill=True, fill_color="magenta" if is_selected_province else rain_color(p['rain_24h']),
-            fill_opacity=.9 if is_selected_province else .7,
-            weight=3 if is_selected_province else 1,
-            tooltip=f"{p['station']} — {p['province']}" + (" (จังหวัดที่เลือก)" if is_selected_province else ""),
-            popup=folium.Popup(popup,max_width=300)
-        ).add_to(m)
-    legend = """<div style='position: fixed; bottom: 20px; left: 20px; z-index: 9999; background: white; padding: 10px 12px; border: 1px solid #999; border-radius: 6px; font-size: 12px; box-shadow: 0 1px 5px rgba(0,0,0,.25)'>
-    <b>เกณฑ์ฝน 24 ชม. (mm)</b><br>
-    <span style='color:blue'>●</span> ≤10 &nbsp; <span style='color:lightblue'>●</span> &gt;10–20 &nbsp; <span style='color:green'>●</span> &gt;20–35 &nbsp; <span style='color:#d6b400'>●</span> &gt;35–50 &nbsp; <span style='color:orange'>●</span> &gt;50–70 &nbsp; <span style='color:darkorange'>●</span> &gt;70–90 &nbsp; <span style='color:red'>●</span> &gt;90
-    </div>"""
-    m.get_root().html.add_child(Element(legend))
-    st_folium(m,use_container_width=True,height=620,returned_objects=[])
-    sources=sorted({p.get("source", "API") for p in points})
-    st.caption(f"แสดงสถานีฝน {len(points):,} สถานี | แหล่งข้อมูล: {", ".join(sources)} | จุดสีแดง/ส้มเข้มแสดงสถานีที่มีฝนสะสม 24 ชั่วโมงสูง")
+# Weather Forecast 7 days — placed right after the water-level station table
+st.subheader(f"Weather Forecast 7 วัน — {province}")
+rows, ferr = get_forecast(province)
+if ferr or not rows:
+    st.info(f"ไม่สามารถโหลดพยากรณ์อากาศได้ ({ferr or NO_DATA})")
 else:
-    st.warning("ยังไม่สามารถโหลดข้อมูลสถานีฝน 24 ชั่วโมงย้อนหลังได้")
-    st.caption("แหล่งข้อมูลแผนที่: RID SWOC/HII → ThaiWater → Open-Meteo (สำรองอัตโนมัติ)")
+    cols = st.columns(len(rows))
+    for i, (col, r) in enumerate(zip(cols, rows)):
+        d = datetime.strptime(r["date"], "%Y-%m-%d")
+        icon, desc = wx.wmo_to_thai(r["code"])
+        label = "วันนี้" if i == 0 else THAI_DAYS[d.weekday()]
+        with col:
+            st.markdown(
+                f"**{label}**  \n{d.strftime('%d/%m')}  \n\n{icon}  \n{desc}  \n\n"
+                f"🌡️ {fmt(r['tmax'], '°', 0)} / {fmt(r['tmin'], '°', 0)}  \n"
+                f"🌧️ {fmt(r['precip'], ' mm')}  \n"
+                f"☔ {fmt(r['prob'], '%', 0)}  \n"
+                f"💨 {fmt(r['wind'], ' km/h', 0)}")
+    st.caption("พยากรณ์จาก Open-Meteo ณ จุดพิกัดตัวแทนของจังหวัด (Weather Grid Point) "
+               "ไม่ใช่ข้อมูลจากสถานีตรวจอากาศ")
 
+# Rain map
+st.subheader("แผนที่ฝน 24 ชั่วโมงย้อนหลัง")
+points, source, merr = get_rain_map()
+if not points:
+    st.info(f"ไม่พบข้อมูลแผนที่ฝน ({merr})")
+else:
+    try:
+        import folium
+        from streamlit_folium import st_folium
+
+        m = folium.Map(location=wx.PROVINCES[province], zoom_start=6, tiles="OpenStreetMap")
+        for lat, lon, name, mm in points:
+            folium.CircleMarker(
+                [lat, lon], radius=6, color=wx.rain_color(mm), fill=True,
+                fill_color=wx.rain_color(mm), fill_opacity=0.8,
+                tooltip=f"{name}: {mm:.1f} mm").add_to(m)
+        st_folium(m, height=480, use_container_width=True, returned_objects=[])
+    except ImportError:
+        st.warning("ไม่พบ folium / streamlit-folium — ติดตั้งด้วย pip install -r requirements.txt")
+        st.dataframe(pd.DataFrame(points, columns=["lat", "lon", "สถานี/จังหวัด", "ฝน 24 ชม. (mm)"]),
+                     use_container_width=True, hide_index=True)
+    st.caption(f"แหล่งข้อมูล: {source} · จำนวนจุด: {len(points)}")
+    st.markdown(" ".join(
+        f"<span style='background:{color};padding:2px 8px;border-radius:4px;"
+        f"color:#000;font-size:0.8rem'>{label}</span>" for _, label, color in wx.RAIN_LEGEND),
+        unsafe_allow_html=True)
+
+# ---------------------------------------------------------------- Section 2
 st.header("2. AI Flood Risk Analysis")
-# ผลวิเคราะห์ต้องผูกกับจังหวัดและ timestamp ของข้อมูลที่กำลังแสดงในข้อ 1
-if data and st.session_state.get("province_data_province") == province:
-    data_updated_at = str(data.get("updated_at", "ไม่ระบุเวลา"))
-    prediction_is_current = (
-        st.session_state.get("prediction_province") == province
-        and st.session_state.get("prediction_data_updated_at") == data_updated_at
-    )
-    if data.get("water_level_m") is None:
-        st.warning(f"จังหวัด{province} ยังไม่มีข้อมูลระดับน้ำเพียงพอ จึงไม่แสดงผลวิเคราะห์ใหม่")
-        for key in ("prediction", "model_prediction", "probabilities", "reasons", "prediction_province", "prediction_data_updated_at"):
-            st.session_state.pop(key, None)
-    else:
-        if not prediction_is_current:
-            try:
-                model_pred, model_probs = predict_risk(data)
-                final, final_probs, reasons = apply_realtime_safety_layer(model_pred, model_probs, data)
-                st.session_state.prediction = final
-                st.session_state.model_prediction = model_pred
-                st.session_state.probabilities = final_probs
-                st.session_state.reasons = reasons
-                st.session_state.prediction_province = province
-                st.session_state.prediction_data_updated_at = data_updated_at
-                st.session_state.history.insert(0, {
-                    "จังหวัด": province,
-                    "ฝน1ชม.(mm)": data.get("rainfall_1h"),
-                    "ฝน24ชม.(mm)": data.get("rainfall_24h"),
-                    "ฝน3วัน(mm)": data.get("rainfall_3d"),
-                    "ระดับน้ำ(m)": data.get("water_level_m"),
-                    "ล้นตลิ่ง": data.get("overbank_count"),
-                    "AI Model": model_pred,
-                    "Final Risk": final,
-                    "อัปเดตข้อมูล": data_updated_at,
-                })
-            except Exception as e:
-                st.error(f"ไม่สามารถวิเคราะห์ข้อมูลของจังหวัด{province} ได้: {e}")
-        st.caption(f"จังหวัดที่วิเคราะห์: {province} | อ้างอิงข้อมูลล่าสุด: {data_updated_at}")
-        if st.button("🔎 วิเคราะห์ซ้ำจากข้อมูลจังหวัดนี้", type="primary", use_container_width=True):
-            try:
-                model_pred, model_probs = predict_risk(data)
-                final, final_probs, reasons = apply_realtime_safety_layer(model_pred, model_probs, data)
-                st.session_state.prediction = final
-                st.session_state.model_prediction = model_pred
-                st.session_state.probabilities = final_probs
-                st.session_state.reasons = reasons
-                st.session_state.prediction_province = province
-                st.session_state.prediction_data_updated_at = data_updated_at
-                st.session_state.history.insert(0, {
-                    "จังหวัด": province,
-                    "ฝน1ชม.(mm)": data.get("rainfall_1h"),
-                    "ฝน24ชม.(mm)": data.get("rainfall_24h"),
-                    "ฝน3วัน(mm)": data.get("rainfall_3d"),
-                    "ระดับน้ำ(m)": data.get("water_level_m"),
-                    "ล้นตลิ่ง": data.get("overbank_count"),
-                    "AI Model": model_pred,
-                    "Final Risk": final,
-                    "อัปเดตข้อมูล": data_updated_at,
-                })
-                st.rerun()
-            except Exception as e:
-                st.error(f"ไม่สามารถวิเคราะห์ข้อมูลของจังหวัด{province} ได้: {e}")
+
+try:
+    bundle = pred.load_bundle()
+except Exception as exc:  # noqa: BLE001
+    st.error(f"โหลด/ฝึกโมเดลไม่สำเร็จ: {exc}")
+    st.stop()
+
+DEFAULTS = {"in_rain": 50.0, "in_water": 2.0, "in_hum": 75.0, "in_temp": 30.0}
+for k, v in DEFAULTS.items():
+    st.session_state.setdefault(k, v)
+st.session_state.setdefault("history", [])
+
+
+def fill_from_api():
+    """Fill inputs from real API values (only those that exist). Water level stays manual."""
+    r24 = rain.get("24h")
+    if r24 is not None:
+        st.session_state.in_rain = float(min(max(r24, 0), 500))
+    if weather.get("humidity") is not None:
+        st.session_state.in_hum = float(min(max(weather["humidity"], 0), 100))
+    if weather.get("temperature") is not None:
+        st.session_state.in_temp = float(min(max(weather["temperature"], -10), 50))
+
+
+st.caption("โมเดลรับค่า Rainfall, Water Level, Humidity, Temperature — ปุ่มด้านล่างจะดึงฝน 24 ชม. "
+           "ความชื้น และอุณหภูมิจาก API (ถ้ามี) ส่วนระดับน้ำ (Water_Level_m ช่วง 0–10 m "
+           "ตามข้อมูลฝึก) ต้องกรอกเอง เพราะค่าระดับน้ำของสถานีอ้างอิงคนละฐานกับข้อมูลฝึก")
+if weather.get("error"):
+    st.caption(f"⚠️ สภาพอากาศปัจจุบัน: {weather['error']}")
 else:
-    st.warning("กรุณารอให้ข้อ 1 ดึงข้อมูลของจังหวัดที่เลือกสำเร็จก่อน ระบบจึงจะวิเคราะห์ความเสี่ยงจากข้อมูลชุดเดียวกันได้")
+    st.caption(f"สภาพอากาศปัจจุบัน (Open-Meteo, จุดตัวแทนจังหวัด): "
+               f"{fmt(weather['temperature'], ' °C')} · ความชื้น {fmt(weather['humidity'], '%', 0)} · "
+               f"ฝน {fmt(weather['precipitation'], ' mm')} · ลม {fmt(weather['wind'], ' km/h')}")
+st.button("⬇️ ใช้ค่าจาก API", on_click=fill_from_api)
 
-if ("prediction" in st.session_state
-        and st.session_state.get("prediction_province") == province
-        and st.session_state.get("province_data_province") == province):
-    labels = {"LOW": "🟢 ความเสี่ยงต่ำ", "MEDIUM": "🟡 ความเสี่ยงปานกลาง", "HIGH": "🔴 ความเสี่ยงสูง"}
-    st.success(f"ผลการประเมินจังหวัด{province}: {labels[st.session_state.prediction]}")
-    if st.session_state.get("model_prediction") != st.session_state.prediction:
-        st.warning(f"AI Model เดิมประเมิน {st.session_state.model_prediction} แต่ Real-time Water Safety Layer ปรับเป็น {st.session_state.prediction} จากข้อมูลสถานีจริง")
-    if st.session_state.get("reasons"):
-        st.write("**เหตุผลจากข้อมูลปัจจุบัน:**")
-        for r in st.session_state.reasons:
-            st.write("• " + r)
-    p = st.session_state.probabilities
-    a, b, c = st.columns(3)
-    a.metric("LOW", f"{p.get('LOW', 0)*100:.2f}%")
-    b.metric("MEDIUM", f"{p.get('MEDIUM', 0)*100:.2f}%")
-    c.metric("HIGH", f"{p.get('HIGH', 0)*100:.2f}%")
+ic = st.columns(4)
+rng = pred.INPUT_RANGES
+in_rain = ic[0].number_input("Rainfall (mm)", *rng["Rainfall_mm"], key="in_rain", step=1.0)
+in_water = ic[1].number_input("Water Level (m)", *rng["Water_Level_m"], key="in_water", step=0.1)
+in_hum = ic[2].number_input("Humidity (%)", *rng["Humidity_percent"], key="in_hum", step=1.0)
+in_temp = ic[3].number_input("Temperature (°C)", *rng["Temperature_C"], key="in_temp", step=0.5)
 
-st.header("3. AI Model Performance")
-a,b,c=st.columns(3); a.metric("Model Accuracy",f"{bundle['accuracy']*100:.2f}%"); b.metric("Decision Trees",bundle['model'].n_estimators); c.metric("Training Dataset",len(df))
-st.caption("Accuracy มาจาก Synthetic Prototype Dataset ไม่ใช่ความแม่นยำที่ผ่านการรับรองจากข้อมูลน้ำท่วมจริง")
-
-st.header("4. AI Feature Importance")
-imp=feature_importance(); st.dataframe(imp.style.format({"Importance":"{:.4f}"}),use_container_width=True,hide_index=True)
-if not Path("images/feature_importance.png").exists(): create_feature_importance_chart()
-st.image("images/feature_importance.png",use_container_width=True)
-
-st.header("5. วิเคราะห์ข้อมูล")
-x,y=st.columns(2)
-with x: st.subheader("จำนวนข้อมูลแต่ละระดับ"); st.bar_chart(df["Risk"].value_counts())
-with y: st.subheader("ตัวอย่าง Training Dataset"); st.dataframe(df.head(10),use_container_width=True)
-
-st.header("6. ประวัติการวิเคราะห์")
-if st.session_state.history:
-    st.dataframe(pd.DataFrame(st.session_state.history),use_container_width=True,hide_index=True)
-    if st.button("ล้างประวัติ"): st.session_state.history=[]; st.rerun()
-else: st.write("ยังไม่มีประวัติ")
-
-st.header("7. แหล่งข้อมูลและข้อจำกัด")
-st.markdown("""**ThaiWater** — ข้อมูลฝนและระดับน้ำจากสถานีตรวจวัดของคลังข้อมูลน้ำแห่งชาติ
-
-**Open-Meteo** — อุณหภูมิ ความชื้น สภาพอากาศปัจจุบัน และ Weather Forecast 7 วันของพิกัดตัวแทนจังหวัด
-
-**AI Model** — Random Forest ที่ฝึกด้วย Synthetic Prototype Dataset ที่ออกแบบให้เรียนรู้หลายตัวแปรด้านฝนและน้ำ
-
-**Real-time Water Safety Layer** — ชั้นตรวจสอบข้อมูลสถานีจริง เช่น น้ำล้นตลิ่ง ระดับวิกฤต และแนวโน้มระดับน้ำ เพื่อไม่ให้โมเดลต้นแบบให้ LOW ทั้งที่ข้อมูลภาคสนามอยู่ในภาวะอันตราย
-
-**ข้อจำกัด:** โปรเจกต์นี้ยังไม่ใช่ระบบเตือนภัยอย่างเป็นทางการ และโมเดลยังไม่ได้รับการ validate ด้วยชุดข้อมูลน้ำท่วมจริงในระยะยาว จึงไม่ควรใช้แทนประกาศเตือนภัยจากหน่วยงานรัฐ""")
-st.warning("⚠️ ใช้เพื่อการศึกษาและพัฒนา Portfolio ไม่ใช่ระบบตัดสินใจด้านความปลอดภัยในสถานการณ์จริง")
-
-
-st.divider()
-with st.expander("📊 สถิติการใช้งานเว็บไซต์", expanded=False):
+if st.button("🔮 ประเมินความเสี่ยง", type="primary"):
+    data = {"Rainfall_mm": in_rain, "Water_Level_m": in_water,
+            "Humidity_percent": in_hum, "Temperature_C": in_temp}
     try:
-        usage = get_usage_stats()
-        st.caption("สถิติจากฐานข้อมูล SQLite ของแอปนี้ นับจำนวนเซสชันและการเลือกจังหวัด โดยไม่เก็บ IP หรือชื่อผู้ใช้")
-        a, b = st.columns(2)
-        a.metric("เซสชันที่บันทึกไว้", f"{usage['sessions']:,}")
-        b.metric("การเปิดดูจังหวัด", f"{usage['province_views']:,}")
-        if usage["top_provinces"]:
-            st.markdown("**จังหวัดที่ถูกเลือกบ่อย (5 อันดับแรก)**")
-            st.dataframe(
-                pd.DataFrame(usage["top_provinces"], columns=["จังหวัด", "จำนวนครั้งที่บันทึก"]),
-                use_container_width=True, hide_index=True
-            )
-        st.caption("หมายเหตุ: เป็นสถิติจากไฟล์ฐานข้อมูลของแอป ไม่ใช่จำนวนคนจริงแบบไม่ซ้ำกัน และอาจเริ่มนับใหม่เมื่อแพลตฟอร์มลบไฟล์หรือรีสตาร์ตระบบ")
-    except Exception:
-        st.info("ขณะนี้ยังไม่สามารถอ่านสถิติการใช้งานได้")
+        label, probs = pred.predict_risk(data)
+        safety = pred.apply_realtime_safety_layer(
+            label, probs, {"overbank": summary["overbank"],
+                           "warning_critical": summary["warning_critical"]})
+        st.session_state.last_result = (province, safety)
+        st.session_state.history.append({
+            "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "จังหวัด": province,
+            "Rainfall": in_rain, "Water Level": in_water, "Humidity": in_hum,
+            "Temperature": in_temp, "Prediction (AI)": label, "Final (Safety Layer)": safety["final"]})
+    except ValueError as exc:
+        st.error(f"ข้อมูลนำเข้าไม่ถูกต้อง: {exc}")
+
+if "last_result" in st.session_state:
+    res_province, res = st.session_state.last_result
+    left, right = st.columns(2)
+    with left:
+        st.subheader("🤖 AI Model (RandomForest Prototype)")
+        st.metric("ผลทำนาย", res["model_pred"])
+        st.bar_chart(pd.Series(res["model_probs"]).reindex(pred.LABELS).fillna(0))
+        st.caption("ผลจากโมเดลที่ฝึกด้วย Synthetic Dataset")
+    with right:
+        st.subheader("🛡️ Real-time Safety Layer (กฎ ไม่ใช่ ML)")
+        icon, text = RISK_TEXT[res["final"]]
+        st.metric("ระดับความเสี่ยงสุดท้าย", f"{icon} {res['final']}")
+        st.write(res["reason"])
+        if res["changed"]:
+            st.warning("ยกระดับความเสี่ยงด้วยข้อมูลสถานีจริง ไม่ใช่การเปลี่ยนผลการเรียนรู้ของโมเดล")
+        st.write(text)
+    st.caption(f"จังหวัดที่ใช้ตรวจสถานี: {res_province}")
+st.warning(DISCLAIMER)
+
+# ---------------------------------------------------------------- Section 3
+st.header("3. AI Model Performance")
+met = bundle["metrics"]
+mc = st.columns(3)
+mc[0].metric("Model Accuracy", f"{met['accuracy'] * 100:.2f}%")
+mc[1].metric("Decision Trees", met["n_estimators"])
+mc[2].metric("Training Dataset", f"{met['n_rows']:,} rows (synthetic)")
+st.caption(f"Accuracy คำนวณจากชุดทดสอบ {met['n_test']} แถว (20%) ของ Synthetic Prototype Dataset "
+           "ไม่ใช่ความแม่นยำของระบบพยากรณ์น้ำท่วมจริง")
+if bundle.get("retrained_at_runtime"):
+    st.caption("ℹ️ ไฟล์โมเดลเดิมใช้กับ scikit-learn เวอร์ชันนี้ไม่ได้ ระบบจึงฝึกโมเดลใหม่จาก "
+               "data/flood_data.csv โดยอัตโนมัติ (ค่า Accuracy ด้านบนคำนวณจากการฝึกครั้งนี้)")
+
+rep = pd.DataFrame({k: met["report"][k] for k in met["labels"]}).T[["precision", "recall", "f1-score", "support"]]
+p1, p2 = st.columns(2)
+p1.write("**Precision / Recall / F1-score**")
+p1.dataframe(rep.round(3), use_container_width=True)
+p2.write("**Confusion Matrix** (แถว = จริง, คอลัมน์ = ทำนาย)")
+p2.dataframe(pd.DataFrame(met["confusion_matrix"], index=met["labels"], columns=met["labels"]),
+             use_container_width=True)
+
+st.subheader("Feature Importance")
+fig = da.feature_importance_fig(bundle["importances"])
+st.pyplot(fig)
+plt.close(fig)
+
+# ---------------------------------------------------------------- Section 4
+st.header("4. Data Analysis")
+df = da.load_dataset()
+if df is None:
+    st.info("ไม่พบ data/flood_data.csv — รัน python generate_data.py")
+else:
+    st.caption("วิเคราะห์จาก Synthetic Dataset (ข้อมูลจำลอง ไม่ใช่ข้อมูลน้ำท่วมจริง)")
+    g1, g2 = st.columns(2)
+    for col, builder in ((g1, da.risk_distribution_fig), (g2, da.rain_vs_water_fig)):
+        f = builder(df)
+        col.pyplot(f)
+        plt.close(f)
+    st.write("**Dataset Preview**")
+    st.dataframe(df.head(20), use_container_width=True, hide_index=True)
+
+# ---------------------------------------------------------------- Section 5
+st.header("5. Prediction History")
+if st.session_state.history:
+    st.dataframe(pd.DataFrame(st.session_state.history), use_container_width=True, hide_index=True)
+else:
+    st.write("ยังไม่มีประวัติการทำนาย")
+if st.button("🗑️ Clear History"):
+    st.session_state.history = []
+    st.session_state.pop("last_result", None)
+    st.rerun()
 
 st.divider()
-st.markdown(
-    """
-    <div style="text-align:center; padding: 12px 0 6px 0; color: #6b7280; font-size: 0.9rem;">
-      <strong>ผู้พัฒนา: นาย วชิรวิทย์ ดอนซุยแป</strong><br>
-      โรงเรียนพุทธิรังสีพิบูล · จังหวัดฉะเชิงเทรา<br>
-      KMUTNB Smart Flood AI V3.3
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+st.caption(DISCLAIMER)
